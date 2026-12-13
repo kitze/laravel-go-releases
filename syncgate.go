@@ -46,6 +46,7 @@ type SyncGate struct {
 	maxRun          time.Duration
 	nowFunc         func() time.Time
 	nextToken       int64
+	lastPrune       time.Time
 	inFlight        map[string]syncRun
 	lastStarted     map[string]time.Time
 	blockedUntil    map[string]time.Time
@@ -84,12 +85,68 @@ func (g *SyncGate) SetClock(fn func() time.Time) {
 	g.mu.Unlock()
 }
 
+func (g *SyncGate) pruneInterval() time.Duration {
+	d := g.minInterval
+	if g.failureCooldown < d {
+		d = g.failureCooldown
+	}
+	if g.maxRun < d {
+		d = g.maxRun
+	}
+	return d
+}
+
+func (g *SyncGate) pruneLocked(now time.Time) int {
+	pruned := 0
+	for k, run := range g.inFlight {
+		if now.Sub(run.since) >= g.maxRun {
+			delete(g.inFlight, k)
+			pruned++
+		}
+	}
+	for k, until := range g.blockedUntil {
+		if !now.Before(until) {
+			delete(g.blockedUntil, k)
+			pruned++
+		}
+	}
+	for k, last := range g.lastStarted {
+		if now.Sub(last) >= g.minInterval {
+			if _, active := g.inFlight[k]; !active {
+				delete(g.lastStarted, k)
+				pruned++
+			}
+		}
+	}
+	g.lastPrune = now
+	return pruned
+}
+
+func (g *SyncGate) maybePruneLocked(now time.Time) {
+	if len(g.inFlight) == 0 && len(g.lastStarted) == 0 && len(g.blockedUntil) == 0 {
+		g.lastPrune = now
+		return
+	}
+	if g.lastPrune.IsZero() || now.Sub(g.lastPrune) >= g.pruneInterval() {
+		g.pruneLocked(now)
+	}
+}
+
+// Prune removes expired in-flight leases, cooldowns, and throttle records,
+// returning the number of reclaimed map entries.
+func (g *SyncGate) Prune() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.pruneLocked(g.nowFunc())
+}
+
 // TryStart attempts to acquire a sync lease for key.
 // If allowed, callers MUST invoke Finish(key, token, ok) when the sync completes.
 func (g *SyncGate) TryStart(key string) (ok bool, token int64, reason SyncGateRefusal, retryAfter time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.nowFunc()
+	g.maybePruneLocked(now)
 	if run, exists := g.inFlight[key]; exists && now.Sub(run.since) < g.maxRun {
 		return false, 0, RefusalInFlight, g.maxRun - now.Sub(run.since)
 	}
@@ -113,6 +170,7 @@ func (g *SyncGate) TryStart(key string) (ok bool, token int64, reason SyncGateRe
 func (g *SyncGate) Finish(key string, token int64, ok bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.nowFunc()
 	run, exists := g.inFlight[key]
 	if !exists || run.token != token {
 		return false
@@ -121,8 +179,9 @@ func (g *SyncGate) Finish(key string, token int64, ok bool) bool {
 	if ok {
 		delete(g.blockedUntil, key)
 	} else {
-		g.blockedUntil[key] = g.nowFunc().Add(g.failureCooldown)
+		g.blockedUntil[key] = now.Add(g.failureCooldown)
 	}
+	g.maybePruneLocked(now)
 	return true
 }
 

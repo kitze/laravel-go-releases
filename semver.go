@@ -22,18 +22,42 @@ type Semver struct {
 	Raw        string
 }
 
-var semverRe = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$`)
+var semverRe = regexp.MustCompile(`^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$`)
+
+func isASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareNumericStrings(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
 
 // ParseVersion strips a leading "v" prefix from a git tag name.
 func ParseVersion(tagName string) string {
 	return strings.TrimPrefix(strings.TrimSpace(tagName), "v")
 }
 
-// ParseSemver parses a SemVer string (with optional leading "v" and build metadata).
+// ParseSemver parses a SemVer 2.0.0 string (with optional leading "v" and build metadata).
 func ParseSemver(v string) (*Semver, bool) {
 	s := strings.TrimSpace(v)
 	m := semverRe.FindStringSubmatch(s)
-	if len(m) < 4 {
+	if len(m) < 6 {
 		return nil, false
 	}
 	maj, err1 := strconv.Atoi(m[1])
@@ -46,6 +70,16 @@ func ParseSemver(v string) (*Semver, bool) {
 	if m[4] != "" {
 		pre = strings.Split(m[4], ".")
 		for _, id := range pre {
+			if id == "" {
+				return nil, false
+			}
+			if isASCIIDigits(id) && len(id) > 1 && id[0] == '0' {
+				return nil, false
+			}
+		}
+	}
+	if m[5] != "" {
+		for _, id := range strings.Split(m[5], ".") {
 			if id == "" {
 				return nil, false
 			}
@@ -111,19 +145,19 @@ func CompareSemver(a, b *Semver) int {
 		if pa == pb {
 			continue
 		}
-		na, erra := strconv.Atoi(pa)
-		nb, errb := strconv.Atoi(pb)
-		if erra == nil && errb == nil {
-			if na < nb {
-				return -1
+		numA := isASCIIDigits(pa)
+		numB := isASCIIDigits(pb)
+		if numA && numB {
+			if cmp := compareNumericStrings(pa, pb); cmp != 0 {
+				return cmp
 			}
-			return 1
+			continue
 		}
 		// Numeric identifiers always have lower precedence than non-numeric identifiers.
-		if erra == nil {
+		if numA {
 			return -1
 		}
-		if errb == nil {
+		if numB {
 			return 1
 		}
 		if pa < pb {
@@ -153,25 +187,34 @@ func SemverGT(latest, current string) bool {
 // SortReleasesByVersionDesc returns a copy of releases ordered from newest SemVer to oldest,
 // breaking ties by PublishedAt descending. Non-SemVer releases sort after valid SemVer releases.
 func SortReleasesByVersionDesc(releases []Release) []Release {
-	out := make([]Release, len(releases))
-	copy(out, releases)
-	sort.SliceStable(out, func(i, j int) bool {
-		ai, oka := ParseSemver(out[i].Version)
-		bj, okb := ParseSemver(out[j].Version)
-		if oka && okb {
-			cmp := CompareSemver(ai, bj)
-			if cmp != 0 {
+	type parsedRelease struct {
+		rel Release
+		sv  *Semver
+	}
+	items := make([]parsedRelease, len(releases))
+	for i, r := range releases {
+		sv, _ := ParseSemver(r.Version)
+		items[i] = parsedRelease{rel: r, sv: sv}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		ai, bj := items[i].sv, items[j].sv
+		if ai != nil && bj != nil {
+			if cmp := CompareSemver(ai, bj); cmp != 0 {
 				return cmp > 0
 			}
-			return out[i].PublishedAt.After(out[j].PublishedAt)
+			return items[i].rel.PublishedAt.After(items[j].rel.PublishedAt)
 		}
-		if oka {
+		if ai != nil {
 			return true
 		}
-		if okb {
+		if bj != nil {
 			return false
 		}
-		return out[i].PublishedAt.After(out[j].PublishedAt)
+		return items[i].rel.PublishedAt.After(items[j].rel.PublishedAt)
 	})
+	out := make([]Release, len(items))
+	for i, item := range items {
+		out[i] = item.rel
+	}
 	return out
 }

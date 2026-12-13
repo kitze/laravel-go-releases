@@ -2,12 +2,20 @@ package releases
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"html"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
+
+// ErrInvalidSparkleVersion is returned by ComputeSparkleVersionChecked when a
+// version cannot be safely encoded in the requested Sparkle strategy (for
+// example, minor/patch >= 100 or integer overflow in NUMERIC_BUILD).
+var ErrInvalidSparkleVersion = errors.New("releases: version cannot be represented in Sparkle strategy")
 
 const (
 	// SparkleStrategySemver preserves semantic versions (e.g. "1.0.16", "1.0.16b2").
@@ -35,7 +43,7 @@ var (
 	edSignatureBase64Re   = regexp.MustCompile(`^[A-Za-z0-9+/]{86}==$`)
 	edSignatureAttrRe     = regexp.MustCompile(`sparkle:edSignature="([^"]*)"`)
 	whatsChangedHeadingRe = regexp.MustCompile(`(?i)^## What's Changed\s*`)
-	fullChangelogOnlyRe   = regexp.MustCompile(`(?i)^\*\*Full Changelog\*\*:`)
+	fullChangelogOnlyRe   = regexp.MustCompile(`(?i)^\*\*Full Changelog\*\*:[ \t]*\S+[ \t]*$`)
 	sparkleVerRe          = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z]+)(?:\.(\d+))?)?$`)
 	mdBoldRe              = regexp.MustCompile(`\*\*(.+?)\*\*`)
 	mdCodeRe              = regexp.MustCompile("`([^`]+)`")
@@ -63,23 +71,34 @@ func ParseEdSignature(text string) string {
 	return val
 }
 
-// ComputeSparkleVersion converts a SemVer string into a Sparkle `sparkle:version`
-// using either SEMVER or NUMERIC_BUILD strategy.
-func ComputeSparkleVersion(version, strategy string) string {
+// ComputeSparkleVersionChecked converts a SemVer string into a Sparkle
+// `sparkle:version` using either SEMVER or NUMERIC_BUILD strategy, returning
+// ErrInvalidSparkleVersion if parsing fails, if minor/patch >= 100 under
+// NUMERIC_BUILD (which would collide with higher versions), or on overflow.
+func ComputeSparkleVersionChecked(version, strategy string) (string, error) {
 	m := sparkleVerRe.FindStringSubmatch(strings.TrimSpace(version))
 	if len(m) == 0 {
-		return version
+		return "", fmt.Errorf("%w: %q", ErrInvalidSparkleVersion, version)
 	}
-	maj, _ := strconv.Atoi(m[1])
-	min, _ := strconv.Atoi(m[2])
-	pat, _ := strconv.Atoi(m[3])
+	maj, err1 := strconv.Atoi(m[1])
+	min, err2 := strconv.Atoi(m[2])
+	pat, err3 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || min < 0 || pat < 0 {
+		return "", fmt.Errorf("%w: %q", ErrInvalidSparkleVersion, version)
+	}
 	stable := fmt.Sprintf("%d.%d.%d", maj, min, pat)
 	if strategy == SparkleStrategyNumericBuild {
+		if min >= 100 || pat >= 100 {
+			return "", fmt.Errorf("%w: minor and patch must be < 100 for NUMERIC_BUILD (%q)", ErrInvalidSparkleVersion, version)
+		}
+		if maj > (math.MaxInt-9999)/10000 {
+			return "", fmt.Errorf("%w: numeric build overflow (%q)", ErrInvalidSparkleVersion, version)
+		}
 		stable = strconv.Itoa(maj*10000 + min*100 + pat)
 	}
 	preTag := m[4]
 	if preTag == "" {
-		return stable
+		return stable, nil
 	}
 	suffix := "d"
 	switch strings.ToLower(preTag) {
@@ -92,14 +111,30 @@ func ComputeSparkleVersion(version, strategy string) string {
 	}
 	buildNum := 1
 	if m[5] != "" {
-		if n, err := strconv.Atoi(m[5]); err == nil && n > 0 {
+		n, err := strconv.Atoi(m[5])
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				buildNum = 255
+			}
+		} else if n > 0 {
 			buildNum = n
 			if buildNum > 255 {
 				buildNum = 255
 			}
 		}
 	}
-	return fmt.Sprintf("%s%s%d", stable, suffix, buildNum)
+	return fmt.Sprintf("%s%s%d", stable, suffix, buildNum), nil
+}
+
+// ComputeSparkleVersion converts a SemVer string into a Sparkle `sparkle:version`
+// using either SEMVER or NUMERIC_BUILD strategy. For strict range/overflow
+// validation under NUMERIC_BUILD, prefer ComputeSparkleVersionChecked.
+func ComputeSparkleVersion(version, strategy string) string {
+	if out, err := ComputeSparkleVersionChecked(version, strategy); err == nil {
+		return out
+	}
+	// Fallback preserving raw version on invalid input or numeric-build overflow/range error.
+	return version
 }
 
 // PickMacUpdateAsset selects the preferred macOS update asset for Sparkle
@@ -272,12 +307,29 @@ a { color: #2563eb; }
   a { color: #60a5fa; }
 }`
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(maxBytes)
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if b.Len()+size > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+		s = s[size:]
+	}
+	return b.String()
+}
+
 func formatSparkleReleaseNotes(notes string) string {
 	trimmed := strings.TrimSpace(notes)
 	looksHTML := strings.HasPrefix(trimmed, "<")
 	content := trimmed
 	if !looksHTML && len(content) >= 5000 {
-		content = content[:500] + "..."
+		content = truncateUTF8Bytes(content, 500) + "..."
 	}
 	var rendered string
 	if looksHTML {

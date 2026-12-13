@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.laravel.com/web"
@@ -18,15 +19,34 @@ const (
 	DefaultImmutableCacheControl = "public, max-age=31536000, no-transform"
 	// DefaultFeedCacheControl caches update feed XML/YAML briefly.
 	DefaultFeedCacheControl = "public, max-age=60"
+
+	defaultStreamHeaderTimeout = 30 * time.Second
 )
+
+var (
+	defaultStreamTransportOnce sync.Once
+	defaultStreamTransport     *http.Transport
+)
+
+func sharedDefaultStreamTransport() *http.Transport {
+	defaultStreamTransportOnce.Do(func() {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.ResponseHeaderTimeout = defaultStreamHeaderTimeout
+		defaultStreamTransport = tr
+	})
+	return defaultStreamTransport
+}
 
 // StreamOptions configures framing-safe binary download headers.
 type StreamOptions struct {
-	ContentType  string
-	FallbackSize int64 // < 0 means unknown
-	Filename     string
-	CacheControl string
-	Inline       bool
+	ContentType       string
+	FallbackSize      int64 // > 0 emits Content-Length fallback when upstream omits it; set FallbackSizeKnown for explicit 0
+	FallbackSizeKnown bool
+	Filename          string
+	CacheControl      string
+	Inline            bool
+	ETag              string    // Optional strong ETag (e.g. `"v1"`) used for If-Range validation in ServeBytes
+	LastModified      time.Time // Optional modification time used for If-Range validation in ServeBytes
 }
 
 var contentRangeBytesRe = regexp.MustCompile(`(?i)^bytes\s+(\d+)-(\d+)/(\d+|\*)$`)
@@ -110,13 +130,19 @@ func isUpstreamCompressed(h http.Header) bool {
 // headers for proxied binary downloads.
 //
 // In particular, Content-Length is never emitted when the upstream response was
-// compressed (preventing framing mismatches), and on 206 Partial Content responses
-// it falls back to deriving the exact length from Content-Range when upstream
-// omits Content-Length.
+// compressed (preventing framing mismatches) while preserving the upstream
+// Content-Encoding so compressed bytes are never mislabeled as identity. On 206
+// Partial Content responses it falls back to deriving the exact length from
+// Content-Range when upstream omits Content-Length. Non-200/206 responses
+// default to Cache-Control: no-store.
 func ApplyProxyDownloadHeaders(dst http.Header, status int, src http.Header, opts StreamOptions) {
 	cacheControl := opts.CacheControl
 	if cacheControl == "" {
-		cacheControl = DefaultImmutableCacheControl
+		if status == http.StatusOK || status == http.StatusPartialContent {
+			cacheControl = DefaultImmutableCacheControl
+		} else {
+			cacheControl = "no-store"
+		}
 	}
 	ct := ""
 	if src != nil {
@@ -130,7 +156,8 @@ func ApplyProxyDownloadHeaders(dst http.Header, status int, src http.Header, opt
 	}
 	dst.Set("Content-Type", ct)
 
-	if src == nil || !isUpstreamCompressed(src) {
+	compressed := src != nil && isUpstreamCompressed(src)
+	if !compressed {
 		upLen := ""
 		if src != nil {
 			upLen = strings.TrimSpace(src.Get("Content-Length"))
@@ -149,7 +176,7 @@ func ApplyProxyDownloadHeaders(dst http.Header, status int, src http.Header, opt
 		} else if status == http.StatusOK {
 			if upLen != "" {
 				dst.Set("Content-Length", upLen)
-			} else if opts.FallbackSize >= 0 {
+			} else if opts.FallbackSize > 0 || (opts.FallbackSizeKnown && opts.FallbackSize >= 0) {
 				dst.Set("Content-Length", strconv.FormatInt(opts.FallbackSize, 10))
 			}
 		}
@@ -164,7 +191,11 @@ func ApplyProxyDownloadHeaders(dst http.Header, status int, src http.Header, opt
 	}
 	dst.Set("Accept-Ranges", ar)
 	dst.Set("Cache-Control", cacheControl)
-	dst.Set("Content-Encoding", "identity")
+	if compressed {
+		dst.Set("Content-Encoding", strings.TrimSpace(src.Get("Content-Encoding")))
+	} else {
+		dst.Set("Content-Encoding", "identity")
+	}
 
 	if src != nil {
 		if cr := src.Get("Content-Range"); cr != "" {
@@ -185,8 +216,38 @@ func ApplyProxyDownloadHeaders(dst http.Header, status int, src http.Header, opt
 	}
 }
 
+func ifRangeMatches(ifRange, etag, lastModHeader string, lastMod time.Time) bool {
+	ifRange = strings.TrimSpace(ifRange)
+	if ifRange == "" {
+		return true
+	}
+	// RFC 9110 §13.1.5: weak validators never match If-Range.
+	if strings.HasPrefix(ifRange, "W/") || strings.HasPrefix(ifRange, "w/") {
+		return false
+	}
+	if strings.HasPrefix(ifRange, `"`) {
+		etag = strings.TrimSpace(etag)
+		return etag != "" && strings.HasPrefix(etag, `"`) && etag == ifRange
+	}
+	wantMod, err := http.ParseTime(ifRange)
+	if err != nil {
+		return false
+	}
+	repMod := lastMod
+	if repMod.IsZero() && strings.TrimSpace(lastModHeader) != "" {
+		if parsed, err := http.ParseTime(strings.TrimSpace(lastModHeader)); err == nil {
+			repMod = parsed
+		}
+	}
+	if repMod.IsZero() {
+		return false
+	}
+	return wantMod.UTC().Truncate(time.Second).Equal(repMod.UTC().Truncate(time.Second))
+}
+
 // ServeBytes serves an in-memory binary payload with framing-safe headers,
-// HEAD support, and single byte-range 206 Partial Content / 416 handling.
+// HEAD support, If-Range validation, and GET single byte-range 206 Partial
+// Content / 416 handling.
 func ServeBytes(w http.ResponseWriter, r *http.Request, data []byte, opts StreamOptions) {
 	ct := opts.ContentType
 	if ct == "" {
@@ -205,14 +266,27 @@ func ServeBytes(w http.ResponseWriter, r *http.Request, data []byte, opts Stream
 		safeName := strings.ReplaceAll(opts.Filename, `"`, `\"`)
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disp, safeName))
 	}
+	if opts.ETag != "" {
+		w.Header().Set("ETag", opts.ETag)
+	}
+	if !opts.LastModified.IsZero() {
+		w.Header().Set("Last-Modified", opts.LastModified.UTC().Format(http.TimeFormat))
+	}
 	w.Header().Set("Cache-Control", cc)
 	w.Header().Set("Content-Encoding", "identity")
 	w.Header().Set("Accept-Ranges", "bytes")
 
 	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
-	if rangeHdr != "" && strings.HasPrefix(strings.ToLower(rangeHdr), "bytes=") && !strings.Contains(rangeHdr, ",") {
+	if r.Method == http.MethodGet &&
+		rangeHdr != "" &&
+		strings.HasPrefix(strings.ToLower(rangeHdr), "bytes=") &&
+		!strings.Contains(rangeHdr, ",") &&
+		ifRangeMatches(r.Header.Get("If-Range"), w.Header().Get("ETag"), w.Header().Get("Last-Modified"), opts.LastModified) {
 		start, end, ok := ParseSingleByteRange(rangeHdr, int64(len(data)))
 		if !ok {
+			if opts.CacheControl == "" {
+				w.Header().Set("Cache-Control", "no-store")
+			}
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(data)))
 			w.Header().Set("Content-Length", "0")
 			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
@@ -222,9 +296,7 @@ func ServeBytes(w http.ResponseWriter, r *http.Request, data []byte, opts Stream
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
 		w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
 		w.WriteHeader(http.StatusPartialContent)
-		if r.Method != http.MethodHead {
-			_, _ = w.Write(slice)
-		}
+		_, _ = w.Write(slice)
 		return
 	}
 
@@ -257,19 +329,111 @@ type GitHubStreamOptions struct {
 	Transport     http.RoundTripper
 }
 
+type onCloseReadCloser struct {
+	io.ReadCloser
+	once    sync.Once
+	onClose func()
+}
+
+func (c *onCloseReadCloser) Close() error {
+	var err error
+	if c.ReadCloser != nil {
+		err = c.ReadCloser.Close()
+	}
+	c.once.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return err
+}
+
+func wrapResponseBodyCleanup(resp *http.Response, fn func()) {
+	if resp == nil || fn == nil {
+		return
+	}
+	resp.Body = &onCloseReadCloser{
+		ReadCloser: resp.Body,
+		onClose:    fn,
+	}
+}
+
+func prepareHeaderTimeoutTransport(base http.RoundTripper, headerTimeout time.Duration) (rt http.RoundTripper, cleanup func(), usesTransportTimeout bool) {
+	if base == nil {
+		if headerTimeout == defaultStreamHeaderTimeout {
+			return sharedDefaultStreamTransport(), nil, true
+		}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.ResponseHeaderTimeout = headerTimeout
+		return tr, tr.CloseIdleConnections, true
+	}
+	if tr, ok := base.(*http.Transport); ok {
+		cloned := tr.Clone()
+		cloned.ResponseHeaderTimeout = headerTimeout
+		return cloned, cloned.CloseIdleConnections, true
+	}
+	return base, nil, false
+}
+
+func doWithHeaderTimeout(ctx context.Context, client *http.Client, req *http.Request, timeout time.Duration, usesTransportTimeout bool) (*http.Response, error) {
+	if usesTransportTimeout || timeout <= 0 {
+		return client.Do(req)
+	}
+	reqCtx, cancel := context.WithCancel(ctx)
+	req = req.WithContext(reqCtx)
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		resp, err := client.Do(req)
+		ch <- result{resp: resp, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			cancel()
+			return nil, res.err
+		}
+		wrapResponseBodyCleanup(res.resp, cancel)
+		return res.resp, nil
+	case <-timer.C:
+		cancel()
+		go func() {
+			if res := <-ch; res.resp != nil && res.resp.Body != nil {
+				_ = res.resp.Body.Close()
+			}
+		}()
+		return nil, fmt.Errorf("releases: timeout awaiting response headers: %w", context.DeadlineExceeded)
+	case <-ctx.Done():
+		cancel()
+		go func() {
+			if res := <-ch; res.resp != nil && res.resp.Body != nil {
+				_ = res.resp.Body.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
+}
+
 // FetchGitHubAssetStream opens an asset download stream from GitHub's API or
 // browser download URL. When GitHub redirects (302/307) to a pre-signed CDN URL,
 // it follows the redirect WITHOUT forwarding the GitHub Authorization header,
-// forces `Accept-Encoding: identity`, preserves Range headers, and falls back
-// from HEAD to GET if the CDN replies 405 Method Not Allowed.
+// forces `Accept-Encoding: identity`, preserves Range headers, enforces
+// HeaderTimeout only while waiting for response headers (never cutting off long
+// body streams), and falls back from HEAD to GET if the CDN replies 405 Method
+// Not Allowed.
 func FetchGitHubAssetStream(
 	ctx context.Context,
 	assetURL, accessToken, authScheme, rangeHdr, method string,
 	opts *GitHubStreamOptions,
 ) (*http.Response, error) {
 	ua := "laravel-go-releases"
-	headerTimeout := 30 * time.Second
-	var transport http.RoundTripper
+	headerTimeout := defaultStreamHeaderTimeout
+	var baseTransport http.RoundTripper
 	if opts != nil {
 		if opts.UserAgent != "" {
 			ua = opts.UserAgent
@@ -277,12 +441,19 @@ func FetchGitHubAssetStream(
 		if opts.HeaderTimeout > 0 {
 			headerTimeout = opts.HeaderTimeout
 		}
-		transport = opts.Transport
+		baseTransport = opts.Transport
+	}
+
+	rt, transportCleanup, usesTransportTimeout := prepareHeaderTimeoutTransport(baseTransport, headerTimeout)
+	cleanupOnErr := func() {
+		if transportCleanup != nil {
+			transportCleanup()
+		}
 	}
 
 	noRedirClient := &http.Client{
-		Timeout:   headerTimeout,
-		Transport: transport,
+		Timeout:   0,
+		Transport: rt,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -290,6 +461,7 @@ func FetchGitHubAssetStream(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
+		cleanupOnErr()
 		return nil, err
 	}
 	req.Header.Set("User-Agent", ua)
@@ -305,46 +477,58 @@ func FetchGitHubAssetStream(
 		req.Header.Set("Range", rangeHdr)
 	}
 
-	resp, err := noRedirClient.Do(req)
+	resp, err := doWithHeaderTimeout(ctx, noRedirClient, req, headerTimeout, usesTransportTimeout)
 	if err != nil {
+		cleanupOnErr()
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect {
 		loc := resp.Header.Get("Location")
 		if loc != "" {
 			_ = resp.Body.Close()
-			cdnClient := &http.Client{Timeout: 0, Transport: transport}
+			cdnClient := &http.Client{Timeout: 0, Transport: rt}
 			cdnMethod := http.MethodGet
 			if method == http.MethodHead {
 				cdnMethod = http.MethodHead
 			}
 			cdnReq, err := http.NewRequestWithContext(ctx, cdnMethod, loc, nil)
 			if err != nil {
+				cleanupOnErr()
 				return nil, err
 			}
 			cdnReq.Header.Set("Accept-Encoding", "identity")
 			if rangeHdr != "" {
 				cdnReq.Header.Set("Range", rangeHdr)
 			}
-			cdnResp, err := cdnClient.Do(cdnReq)
+			cdnResp, err := doWithHeaderTimeout(ctx, cdnClient, cdnReq, headerTimeout, usesTransportTimeout)
 			if err != nil {
+				cleanupOnErr()
 				return nil, err
 			}
 			if cdnMethod == http.MethodHead && cdnResp.StatusCode == http.StatusMethodNotAllowed {
 				_ = cdnResp.Body.Close()
 				getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, loc, nil)
 				if err != nil {
+					cleanupOnErr()
 					return nil, err
 				}
 				getReq.Header.Set("Accept-Encoding", "identity")
 				if rangeHdr != "" {
 					getReq.Header.Set("Range", rangeHdr)
 				}
-				return cdnClient.Do(getReq)
+				getResp, err := doWithHeaderTimeout(ctx, cdnClient, getReq, headerTimeout, usesTransportTimeout)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+				wrapResponseBodyCleanup(getResp, transportCleanup)
+				return getResp, nil
 			}
+			wrapResponseBodyCleanup(cdnResp, transportCleanup)
 			return cdnResp, nil
 		}
 	}
+	wrapResponseBodyCleanup(resp, transportCleanup)
 	return resp, nil
 }
 
@@ -409,26 +593,41 @@ func StreamBytesHandler(load func(r *http.Request) (data []byte, opts StreamOpti
 
 // ProxyStreamHandler adapts an upstream binary stream opener into a framing-safe
 // Laravel web.Handler. The returned *http.Response body is closed automatically.
+// If an upstream read or stream copy fails after headers are committed, the error
+// is reported through Laravel's error reporter and the HTTP connection is aborted
+// via http.ErrAbortHandler so clients do not mistake a truncated stream for a
+// completed download.
 func ProxyStreamHandler(open func(r *http.Request) (*http.Response, StreamOptions, error)) web.Handler {
-	return web.WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		resp, opts, err := open(r)
-		if err != nil {
-			status := web.StatusOf(err)
-			if status == 0 {
-				status = http.StatusBadGateway
+	return func(wr *web.Request) *web.Response {
+		return web.WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
 			}
-			http.Error(w, err.Error(), status)
-			return
-		}
-		defer func() {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
+			resp, opts, err := open(r)
+			if err != nil {
+				status := web.StatusOf(err)
+				if status == 0 {
+					status = http.StatusBadGateway
+				}
+				http.Error(w, err.Error(), status)
+				return
 			}
-		}()
-		_ = ProxyUpstreamResponse(w, r, resp, opts)
-	}))
+			if resp == nil {
+				http.Error(w, "releases: nil upstream response", http.StatusBadGateway)
+				return
+			}
+			defer func() {
+				if resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			if err := ProxyUpstreamResponse(w, r, resp, opts); err != nil {
+				if r.Context().Err() == nil {
+					wr.Report(err)
+					panic(http.ErrAbortHandler)
+				}
+			}
+		}))(wr)
+	}
 }

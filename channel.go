@@ -79,13 +79,14 @@ type ChannelOptions struct {
 
 // ReleaseRequest describes a client download or auto-update lookup.
 type ReleaseRequest struct {
-	AppType     string
-	Channel     string
-	Platform    string
-	Arch        string
-	Purpose     string // "download" | "update"
-	EnableBeta  bool
-	EnableAlpha bool
+	AppType      string
+	Channel      string
+	Platform     string
+	Arch         string
+	Purpose      string // "download" | "update"
+	EnableBeta   bool
+	EnableAlpha  bool
+	ExactChannel bool
 }
 
 // SelectedRelease pairs a chosen Release with the matched Asset.
@@ -195,19 +196,50 @@ func IsMetadataFile(filename string) bool {
 		strings.HasSuffix(lower, ".blockmap")
 }
 
-// GetReleaseChannel classifies a tag/version into DEV, ALPHA, BETA, or STABLE.
-func GetReleaseChannel(tagName string) string {
-	version := strings.ToLower(ParseVersion(tagName))
-	if devChannelRe.MatchString(version) {
+func hasRCToken(lower string) bool {
+	for _, id := range strings.Split(lower, ".") {
+		for _, tok := range strings.Split(id, "-") {
+			if tok == "rc" || (strings.HasPrefix(tok, "rc") && len(tok) > 2 && isASCIIDigits(tok[2:])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func classifyChannelTokens(lower string, isPrerelease bool) string {
+	devSubject := lower
+	if isPrerelease {
+		devSubject = "-" + lower
+	}
+	if devChannelRe.MatchString(devSubject) {
 		return ChannelDev
 	}
-	if strings.Contains(version, "alpha") {
+	if strings.Contains(lower, "alpha") {
 		return ChannelAlpha
 	}
-	if strings.Contains(version, "beta") || strings.Contains(version, "rc") {
+	if strings.Contains(lower, "beta") || hasRCToken(lower) {
 		return ChannelBeta
 	}
 	return ChannelStable
+}
+
+// GetReleaseChannel classifies a tag/version into DEV, ALPHA, BETA, or STABLE.
+// For valid SemVer strings, only prerelease identifiers are classified (build
+// metadata after '+' is ignored). For non-SemVer tags, build metadata is stripped
+// before classification.
+func GetReleaseChannel(tagName string) string {
+	if sv, ok := ParseSemver(tagName); ok {
+		if len(sv.Prerelease) == 0 {
+			return ChannelStable
+		}
+		return classifyChannelTokens(strings.ToLower(strings.Join(sv.Prerelease, ".")), true)
+	}
+	version := strings.ToLower(ParseVersion(tagName))
+	if idx := strings.IndexByte(version, '+'); idx >= 0 {
+		version = version[:idx]
+	}
+	return classifyChannelTokens(version, false)
 }
 
 // ParsePublicChannel maps a query parameter into STABLE, BETA, or ALPHA (default STABLE).
@@ -377,45 +409,83 @@ func GetArchitectureCandidates(assets []Asset, platform, preferredArch string, u
 	return fallback
 }
 
+func isMetadataAssetName(filename string) bool {
+	lower := strings.ToLower(strings.TrimSpace(filename))
+	if lower == "" || lower == "releases" || IsMetadataFile(lower) {
+		return true
+	}
+	for _, ext := range updateMetadataExts {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func platformDownloadExts(platform string) []string {
+	switch strings.ToLower(platform) {
+	case "darwin":
+		return []string{".dmg", ".pkg", ".zip"}
+	case "android":
+		return []string{".apk"}
+	case "windows":
+		return []string{".exe", ".msi", ".zip"}
+	case "linux":
+		return []string{".appimage", ".deb", ".rpm", ".snap", ".tar.gz", ".tar.xz", ".tar.bz2", ".zip"}
+	default:
+		return nil
+	}
+}
+
+func filterDownloadableAssets(assets []Asset, platform string) []Asset {
+	exts := platformDownloadExts(platform)
+	out := make([]Asset, 0, len(assets))
+	for _, a := range assets {
+		if a.Platform != "" && platform != "" && !strings.EqualFold(a.Platform, platform) {
+			continue
+		}
+		if isMetadataAssetName(a.Name) {
+			continue
+		}
+		if len(exts) > 0 {
+			lower := strings.ToLower(a.Name)
+			matched := false
+			for _, ext := range exts {
+				if strings.HasSuffix(lower, ext) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 // GetPrimaryDownloadAsset selects the preferred installer asset for platform/arch.
+// Non-installer and metadata files (such as .blockmap or .yml) are excluded before
+// architecture selection; returns nil if no downloadable installer exists.
 func GetPrimaryDownloadAsset(assets []Asset, platform, preferredArch string) *Asset {
-	candidates := GetArchitectureCandidates(assets, platform, preferredArch, true)
+	downloadable := filterDownloadableAssets(assets, platform)
+	candidates := GetArchitectureCandidates(downloadable, platform, preferredArch, true)
 	if len(candidates) == 0 {
 		return nil
 	}
-	findExt := func(ext string) *Asset {
+	exts := platformDownloadExts(platform)
+	for _, ext := range exts {
 		for i := range candidates {
 			if strings.HasSuffix(strings.ToLower(candidates[i].Name), ext) {
 				return &candidates[i]
 			}
 		}
-		return nil
 	}
-	switch strings.ToLower(platform) {
-	case "darwin":
-		if a := findExt(".dmg"); a != nil {
-			return a
-		}
-		if a := findExt(".pkg"); a != nil {
-			return a
-		}
-	case "android":
-		if a := findExt(".apk"); a != nil {
-			return a
-		}
-	case "windows":
-		if a := findExt(".exe"); a != nil {
-			return a
-		}
-	case "linux":
-		if a := findExt(".appimage"); a != nil {
-			return a
-		}
-		if a := findExt(".deb"); a != nil {
-			return a
-		}
+	if len(exts) == 0 {
+		return &candidates[0]
 	}
-	return &candidates[0]
+	return nil
 }
 
 // FindCompatibleAsset finds the best matching asset inside a single release for req.
@@ -441,11 +511,13 @@ func FindCompatibleAsset(assets []Asset, req ReleaseRequest) *Asset {
 		}
 		var filtered []Asset
 		for _, a := range platformAssets {
-			if strings.HasSuffix(strings.ToLower(a.Name), ext) {
+			if !isMetadataAssetName(a.Name) && strings.HasSuffix(strings.ToLower(a.Name), ext) {
 				filtered = append(filtered, a)
 			}
 		}
 		platformAssets = filtered
+	} else {
+		platformAssets = filterDownloadableAssets(platformAssets, req.Platform)
 	}
 	arch := req.Arch
 	if arch == "" && req.Platform == PlatformDarwin && req.Purpose == "download" {
@@ -461,12 +533,7 @@ func FindCompatibleAsset(assets []Asset, req ReleaseRequest) *Asset {
 	return GetPrimaryDownloadAsset(candidates, strings.ToLower(req.Platform), "")
 }
 
-// SelectCompatibleRelease returns the newest visible release containing a compatible asset.
-func SelectCompatibleRelease(releases []Release, req ReleaseRequest) *SelectedRelease {
-	visible := GetVisibleReleasesForChannel(releases, req.Channel, ChannelOptions{
-		EnableBeta:  req.EnableBeta,
-		EnableAlpha: req.EnableAlpha,
-	})
+func selectCompatibleFromVisible(visible []Release, req ReleaseRequest) *SelectedRelease {
 	for _, rel := range visible {
 		if asset := FindCompatibleAsset(rel.Assets, req); asset != nil {
 			return &SelectedRelease{Release: rel, Asset: *asset}
@@ -484,8 +551,22 @@ func SelectCompatibleRelease(releases []Release, req ReleaseRequest) *SelectedRe
 	return nil
 }
 
+// SelectCompatibleRelease returns the newest visible release containing a compatible asset.
+func SelectCompatibleRelease(releases []Release, req ReleaseRequest) *SelectedRelease {
+	visible := GetVisibleReleasesForChannel(releases, req.Channel, ChannelOptions{
+		EnableBeta:   req.EnableBeta,
+		EnableAlpha:  req.EnableAlpha,
+		ExactChannel: req.ExactChannel,
+	})
+	return selectCompatibleFromVisible(visible, req)
+}
+
 // GetPlatformDownloadOptions enumerates deduplicated per-platform/arch download choices.
 func GetPlatformDownloadOptions(releases []Release, appType, channel string, opts ChannelOptions) []PlatformDownloadOption {
+	visible := GetVisibleReleasesForChannel(releases, channel, opts)
+	if len(visible) == 0 {
+		return nil
+	}
 	type targetKey struct {
 		platform string
 		arch     string
@@ -516,14 +597,15 @@ func GetPlatformDownloadOptions(releases []Release, appType, channel string, opt
 	seenSelected := make(map[string]bool)
 	var out []PlatformDownloadOption
 	for _, tk := range targets {
-		match := SelectCompatibleRelease(releases, ReleaseRequest{
-			AppType:     appType,
-			Channel:     channel,
-			Platform:    tk.platform,
-			Arch:        tk.arch,
-			Purpose:     "download",
-			EnableBeta:  opts.EnableBeta,
-			EnableAlpha: opts.EnableAlpha,
+		match := selectCompatibleFromVisible(visible, ReleaseRequest{
+			AppType:      appType,
+			Channel:      channel,
+			Platform:     tk.platform,
+			Arch:         tk.arch,
+			Purpose:      "download",
+			EnableBeta:   opts.EnableBeta,
+			EnableAlpha:  opts.EnableAlpha,
+			ExactChannel: opts.ExactChannel,
 		})
 		if match == nil {
 			continue

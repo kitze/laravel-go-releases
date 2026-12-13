@@ -1,11 +1,15 @@
 package releases
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -13,9 +17,14 @@ var (
 	ErrInvalidSemver = errors.New("releases: version is not SemVer-compatible")
 	// ErrNoPlatformAssets is returned when a release has no compatible assets for a feed.
 	ErrNoPlatformAssets = errors.New("releases: no compatible platform assets found")
+	// ErrMissingChecksum is returned when an Electron feed artifact is missing a valid SHA-512 checksum.
+	ErrMissingChecksum = errors.New("releases: artifact missing valid sha512 checksum")
+	// ErrUnsupportedSquirrelPlatform is returned when ResolveSquirrelUpdate is called for a platform
+	// that does not use the Squirrel.Mac JSON update feed protocol (e.g. Squirrel.Windows uses RELEASES + .nupkg).
+	ErrUnsupportedSquirrelPlatform = errors.New("releases: Squirrel JSON feed only supports Squirrel.Mac (DARWIN)")
 )
 
-// ElectronUpdateResponse is the Squirrel.Mac / Squirrel.Windows JSON feed payload.
+// ElectronUpdateResponse is the Squirrel.Mac JSON feed payload.
 type ElectronUpdateResponse struct {
 	Name    string `json:"name"`
 	Notes   string `json:"notes"`
@@ -23,7 +32,7 @@ type ElectronUpdateResponse struct {
 	URL     string `json:"url"`
 }
 
-// BuildElectronUpdateResponse builds a Squirrel JSON update response for rel.
+// BuildElectronUpdateResponse builds a Squirrel.Mac JSON update response for rel.
 func BuildElectronUpdateResponse(rel Release, downloadURL string) ElectronUpdateResponse {
 	return ElectronUpdateResponse{
 		Name:    rel.Version,
@@ -33,10 +42,14 @@ func BuildElectronUpdateResponse(rel Release, downloadURL string) ElectronUpdate
 	}
 }
 
-// ResolveSquirrelUpdate evaluates whether an Electron/Squirrel client running
-// currentVersion has a newer compatible release available.
+// ResolveSquirrelUpdate evaluates whether a Squirrel.Mac client running
+// currentVersion has a newer compatible macOS release available.
 // When up-to-date or no compatible release exists, it returns (nil, sel, nil),
 // signaling HTTP 204 No Content.
+//
+// Only PlatformDarwin is supported; native Squirrel.Windows clients consume a
+// RELEASES manifest and .nupkg packages rather than the Squirrel.Mac JSON feed,
+// so non-Darwin requests return ErrUnsupportedSquirrelPlatform.
 func ResolveSquirrelUpdate(
 	releases []Release,
 	currentVersion string,
@@ -45,6 +58,9 @@ func ResolveSquirrelUpdate(
 ) (*ElectronUpdateResponse, *SelectedRelease, error) {
 	if _, ok := ParseSemver(currentVersion); !ok {
 		return nil, nil, ErrInvalidSemver
+	}
+	if req.Platform != PlatformDarwin {
+		return nil, nil, fmt.Errorf("%w: %q", ErrUnsupportedSquirrelPlatform, req.Platform)
 	}
 	if req.Purpose == "" {
 		req.Purpose = "update"
@@ -69,37 +85,126 @@ func ResolveSquirrelUpdate(
 	return &resp, sel, nil
 }
 
-func pushYmlFileEntry(lines *[]string, asset Asset) {
-	*lines = append(*lines, fmt.Sprintf("  - url: %s", asset.Name))
-	if asset.SHA512 != "" {
-		*lines = append(*lines, fmt.Sprintf("    sha512: %s", asset.SHA512))
+func validateSHA512(sha string) (string, bool) {
+	val := strings.TrimSpace(sha)
+	if !sha512Base64Re.MatchString(val) {
+		return "", false
 	}
-	*lines = append(*lines, fmt.Sprintf("    size: %d", asset.Size))
+	raw, err := base64.StdEncoding.DecodeString(val)
+	if err != nil || len(raw) != 64 || base64.StdEncoding.EncodeToString(raw) != val {
+		return "", false
+	}
+	return val, true
 }
 
-func pushYmlPathAndSha(lines *[]string, mainAsset Asset) {
-	*lines = append(*lines, fmt.Sprintf("path: %s", mainAsset.Name))
-	if mainAsset.SHA512 != "" {
-		*lines = append(*lines, fmt.Sprintf("sha512: %s", mainAsset.SHA512))
-	}
-}
-
-// GenerateLatestMacYml generates electron-updater `latest-mac.yml` content.
-func GenerateLatestMacYml(rel Release, assets []Asset) (string, error) {
-	var macAssets []Asset
+func filterElectronFeedAssets(assets []Asset, platform string) []Asset {
+	out := make([]Asset, 0, len(assets))
 	for _, a := range assets {
-		if a.Platform == PlatformDarwin {
-			macAssets = append(macAssets, a)
+		if a.Platform != platform {
+			continue
+		}
+		if isMetadataAssetName(a.Name) || ClassifyUpdateFile(a.Name) != "artifact" {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func matchPreferredMain(assets []Asset, preferred *Asset) *Asset {
+	if preferred == nil {
+		return nil
+	}
+	for i := range assets {
+		if assets[i].Name == preferred.Name && (preferred.ID == "" || assets[i].ID == preferred.ID) {
+			return &assets[i]
 		}
 	}
+	return nil
+}
+
+type electronYmlFile struct {
+	URL    string `yaml:"url"`
+	SHA512 string `yaml:"sha512"`
+	Size   int64  `yaml:"size"`
+}
+
+func buildElectronYml(rel Release, feedAssets []Asset, mainAsset Asset, includeNotes bool) (string, error) {
+	mainSHA, ok := validateSHA512(mainAsset.SHA512)
+	if !ok {
+		return "", fmt.Errorf("%w: %s", ErrMissingChecksum, mainAsset.Name)
+	}
+	files := make([]electronYmlFile, 0, len(feedAssets))
+	for _, a := range feedAssets {
+		sha, ok := validateSHA512(a.SHA512)
+		if !ok {
+			return "", fmt.Errorf("%w: %s", ErrMissingChecksum, a.Name)
+		}
+		files = append(files, electronYmlFile{
+			URL:    a.Name,
+			SHA512: sha,
+			Size:   a.Size,
+		})
+	}
+
+	root := &yaml.Node{Kind: yaml.MappingNode}
+	addScalar := func(key, val string, style yaml.Style) {
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: val, Style: style},
+		)
+	}
+	addScalar("version", rel.Version, 0)
+
+	var filesNode yaml.Node
+	if err := filesNode.Encode(files); err != nil {
+		return "", err
+	}
+	root.Content = append(root.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "files"},
+		&filesNode,
+	)
+
+	addScalar("path", mainAsset.Name, 0)
+	addScalar("sha512", mainSHA, 0)
+	addScalar("releaseDate", rel.PublishedAt.UTC().Format(time.RFC3339Nano), yaml.SingleQuotedStyle)
+
+	if includeNotes {
+		if notes := GetRenderableReleaseNotes(rel.Notes); notes != "" {
+			normalized := strings.ReplaceAll(notes, "\r\n", "\n")
+			style := yaml.Style(0)
+			if strings.Contains(normalized, "\n") {
+				style = yaml.LiteralStyle
+			}
+			addScalar("releaseNotes", normalized, style)
+		}
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(root); err != nil {
+		_ = enc.Close()
+		return "", err
+	}
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	return strings.TrimRight(buf.String(), "\n"), nil
+}
+
+func generateLatestMacYml(rel Release, assets []Asset, preferredMain *Asset) (string, error) {
+	macAssets := filterElectronFeedAssets(assets, PlatformDarwin)
 	if len(macAssets) == 0 {
 		return "", fmt.Errorf("%w: darwin", ErrNoPlatformAssets)
 	}
-	var mainAsset *Asset
-	for i := range macAssets {
-		if strings.HasSuffix(strings.ToLower(macAssets[i].Name), ".zip") {
-			mainAsset = &macAssets[i]
-			break
+	mainAsset := matchPreferredMain(macAssets, preferredMain)
+	if mainAsset == nil {
+		for i := range macAssets {
+			if strings.HasSuffix(strings.ToLower(macAssets[i].Name), ".zip") {
+				mainAsset = &macAssets[i]
+				break
+			}
 		}
 	}
 	if mainAsset == nil {
@@ -113,85 +218,76 @@ func GenerateLatestMacYml(rel Release, assets []Asset) (string, error) {
 	if mainAsset == nil {
 		return "", fmt.Errorf("%w: no .zip or .dmg macOS asset found", ErrNoPlatformAssets)
 	}
-	lines := []string{fmt.Sprintf("version: %s", rel.Version), "files:"}
-	for _, a := range macAssets {
-		pushYmlFileEntry(&lines, a)
+	return buildElectronYml(rel, macAssets, *mainAsset, true)
+}
+
+// GenerateLatestMacYml generates electron-updater `latest-mac.yml` content.
+func GenerateLatestMacYml(rel Release, assets []Asset) (string, error) {
+	return generateLatestMacYml(rel, assets, nil)
+}
+
+func generateLatestWinYml(rel Release, assets []Asset, preferredMain *Asset) (string, error) {
+	winAssets := filterElectronFeedAssets(assets, PlatformWindows)
+	if len(winAssets) == 0 {
+		return "", fmt.Errorf("%w: windows", ErrNoPlatformAssets)
 	}
-	pushYmlPathAndSha(&lines, *mainAsset)
-	lines = append(lines, fmt.Sprintf("releaseDate: '%s'", rel.PublishedAt.UTC().Format(time.RFC3339Nano)))
-	if notes := GetRenderableReleaseNotes(rel.Notes); notes != "" {
-		escaped := strings.ReplaceAll(strings.ReplaceAll(notes, "\n", `\n`), "'", "''")
-		lines = append(lines, fmt.Sprintf("releaseNotes: '%s'", escaped))
+	mainAsset := matchPreferredMain(winAssets, preferredMain)
+	if mainAsset == nil {
+		mainAsset = &winAssets[0]
+		for i := range winAssets {
+			if strings.HasSuffix(strings.ToLower(winAssets[i].Name), ".exe") {
+				mainAsset = &winAssets[i]
+				break
+			}
+		}
 	}
-	return strings.Join(lines, "\n"), nil
+	return buildElectronYml(rel, winAssets, *mainAsset, false)
 }
 
 // GenerateLatestWinYml generates electron-updater `latest.yml` content for Windows.
 func GenerateLatestWinYml(rel Release, assets []Asset) (string, error) {
-	var winAssets []Asset
-	for _, a := range assets {
-		if a.Platform == PlatformWindows {
-			winAssets = append(winAssets, a)
+	return generateLatestWinYml(rel, assets, nil)
+}
+
+func generateLatestLinuxYml(rel Release, assets []Asset, preferredMain *Asset) (string, error) {
+	linuxAssets := filterElectronFeedAssets(assets, PlatformLinux)
+	if len(linuxAssets) == 0 {
+		return "", fmt.Errorf("%w: linux", ErrNoPlatformAssets)
+	}
+	mainAsset := matchPreferredMain(linuxAssets, preferredMain)
+	if mainAsset == nil {
+		mainAsset = &linuxAssets[0]
+		for i := range linuxAssets {
+			if strings.HasSuffix(strings.ToLower(linuxAssets[i].Name), ".appimage") {
+				mainAsset = &linuxAssets[i]
+				break
+			}
 		}
 	}
-	if len(winAssets) == 0 {
-		return "", fmt.Errorf("%w: windows", ErrNoPlatformAssets)
-	}
-	mainAsset := winAssets[0]
-	for _, a := range winAssets {
-		if strings.HasSuffix(strings.ToLower(a.Name), ".exe") {
-			mainAsset = a
-			break
-		}
-	}
-	lines := []string{fmt.Sprintf("version: %s", rel.Version), "files:"}
-	for _, a := range winAssets {
-		pushYmlFileEntry(&lines, a)
-	}
-	pushYmlPathAndSha(&lines, mainAsset)
-	lines = append(lines, fmt.Sprintf("releaseDate: '%s'", rel.PublishedAt.UTC().Format(time.RFC3339Nano)))
-	return strings.Join(lines, "\n"), nil
+	return buildElectronYml(rel, linuxAssets, *mainAsset, false)
 }
 
 // GenerateLatestLinuxYml generates electron-updater `latest-linux.yml` content.
 func GenerateLatestLinuxYml(rel Release, assets []Asset) (string, error) {
-	var linuxAssets []Asset
-	for _, a := range assets {
-		if a.Platform == PlatformLinux {
-			linuxAssets = append(linuxAssets, a)
-		}
+	return generateLatestLinuxYml(rel, assets, nil)
+}
+
+func generateLatestYmlForPlatform(platform string, rel Release, assets []Asset, preferredMain *Asset) (string, error) {
+	switch platform {
+	case PlatformDarwin:
+		return generateLatestMacYml(rel, assets, preferredMain)
+	case PlatformLinux:
+		return generateLatestLinuxYml(rel, assets, preferredMain)
+	case PlatformWindows:
+		return generateLatestWinYml(rel, assets, preferredMain)
+	default:
+		return "", fmt.Errorf("%w: unsupported platform %q", ErrNoPlatformAssets, platform)
 	}
-	if len(linuxAssets) == 0 {
-		return "", fmt.Errorf("%w: linux", ErrNoPlatformAssets)
-	}
-	mainAsset := linuxAssets[0]
-	for _, a := range linuxAssets {
-		if strings.HasSuffix(strings.ToLower(a.Name), ".appimage") {
-			mainAsset = a
-			break
-		}
-	}
-	lines := []string{fmt.Sprintf("version: %s", rel.Version), "files:"}
-	for _, a := range linuxAssets {
-		pushYmlFileEntry(&lines, a)
-	}
-	pushYmlPathAndSha(&lines, mainAsset)
-	lines = append(lines, fmt.Sprintf("releaseDate: '%s'", rel.PublishedAt.UTC().Format(time.RFC3339Nano)))
-	return strings.Join(lines, "\n"), nil
 }
 
 // GenerateLatestYmlForPlatform dispatches to GenerateLatestMacYml / WinYml / LinuxYml.
 func GenerateLatestYmlForPlatform(platform string, rel Release, assets []Asset) (string, error) {
-	switch platform {
-	case PlatformDarwin:
-		return GenerateLatestMacYml(rel, assets)
-	case PlatformLinux:
-		return GenerateLatestLinuxYml(rel, assets)
-	case PlatformWindows:
-		return GenerateLatestWinYml(rel, assets)
-	default:
-		return "", fmt.Errorf("%w: unsupported platform %q", ErrNoPlatformAssets, platform)
-	}
+	return generateLatestYmlForPlatform(platform, rel, assets, nil)
 }
 
 // ParseMetadataFilenameChannelAndPlatform parses electron-builder feed filenames
@@ -226,33 +322,43 @@ func ParseMetadataFilenameChannelAndPlatform(fileName, fallbackChannel string) (
 
 // GenerateLatestYmlForFilename resolves the newest compatible release for an
 // electron-builder metadata filename (e.g. "latest-mac.yml", "latest.yml",
-// "beta-linux.yml") and generates its YAML body.
+// "beta-linux.yml", "latest-linux-arm64.yml") and generates its YAML body.
 func GenerateLatestYmlForFilename(fileName string, releases []Release, opts ChannelOptions, fallbackChannel string) (string, *Release, error) {
 	channel, platform, arch := ParseMetadataFilenameChannelAndPlatform(fileName, fallbackChannel)
 	sel := SelectCompatibleRelease(releases, ReleaseRequest{
-		AppType:     AppTypeElectron,
-		Channel:     channel,
-		Platform:    platform,
-		Arch:        arch,
-		Purpose:     "update",
-		EnableBeta:  opts.EnableBeta,
-		EnableAlpha: opts.EnableAlpha,
+		AppType:      AppTypeElectron,
+		Channel:      channel,
+		Platform:     platform,
+		Arch:         arch,
+		Purpose:      "update",
+		EnableBeta:   opts.EnableBeta,
+		EnableAlpha:  opts.EnableAlpha,
+		ExactChannel: opts.ExactChannel,
 	})
 	if sel == nil {
 		sel = SelectCompatibleRelease(releases, ReleaseRequest{
-			AppType:     AppTypeElectron,
-			Channel:     channel,
-			Platform:    platform,
-			Arch:        arch,
-			Purpose:     "download",
-			EnableBeta:  opts.EnableBeta,
-			EnableAlpha: opts.EnableAlpha,
+			AppType:      AppTypeElectron,
+			Channel:      channel,
+			Platform:     platform,
+			Arch:         arch,
+			Purpose:      "download",
+			EnableBeta:   opts.EnableBeta,
+			EnableAlpha:  opts.EnableAlpha,
+			ExactChannel: opts.ExactChannel,
 		})
 	}
 	if sel == nil {
 		return "", nil, ErrNoPlatformAssets
 	}
-	yml, err := GenerateLatestYmlForPlatform(platform, sel.Release, sel.Release.Assets)
+	feedAssets := sel.Release.Assets
+	if arch != "" {
+		platformAssets := filterElectronFeedAssets(sel.Release.Assets, platform)
+		feedAssets = GetArchitectureCandidates(platformAssets, strings.ToLower(platform), arch, false)
+		if matchPreferredMain(feedAssets, &sel.Asset) == nil {
+			feedAssets = append([]Asset{sel.Asset}, feedAssets...)
+		}
+	}
+	yml, err := generateLatestYmlForPlatform(platform, sel.Release, feedAssets, &sel.Asset)
 	if err != nil {
 		return "", nil, err
 	}
@@ -263,10 +369,6 @@ func GenerateLatestYmlForFilename(fileName string, releases []Release, opts Chan
 var (
 	electronMetaYmlRe = regexp.MustCompile(`(?i)^(latest|beta|alpha|dev)(-mac|-linux(-arm64)?)?\.yml$`)
 	sha512Base64Re    = regexp.MustCompile(`^[A-Za-z0-9+/]{86}==$`)
-	ymlCommentRe      = regexp.MustCompile(`\s+#.*$`)
-	ymlItemURLRe      = regexp.MustCompile(`^\s*-\s+url:\s*(.+)$`)
-	ymlNestedSHA512Re = regexp.MustCompile(`^\s+sha512:\s*(.+)$`)
-	ymlTopPathSHARe   = regexp.MustCompile(`^(path|sha512):\s*(.+)$`)
 
 	updateArtifactExts = []string{
 		".zip", ".dmg", ".delta", ".pkg", ".tar.gz", ".tar.xz", ".tar.bz2",
@@ -281,49 +383,39 @@ func IsElectronBuilderMetadataYml(name string) bool {
 	return electronMetaYmlRe.MatchString(name)
 }
 
-func unquoteYml(s string) string {
-	v := strings.TrimSpace(s)
-	if len(v) >= 2 && ((v[0] == '\'' && v[len(v)-1] == '\'') || (v[0] == '"' && v[len(v)-1] == '"')) {
-		return v[1 : len(v)-1]
-	}
-	return v
+type parsedElectronBuilderYml struct {
+	Files []struct {
+		URL    string `yaml:"url"`
+		SHA512 string `yaml:"sha512"`
+	} `yaml:"files"`
+	Path   string `yaml:"path"`
+	SHA512 string `yaml:"sha512"`
 }
 
 // ParseElectronBuilderYmlSHA512 extracts asset filename -> base64 SHA-512 pairs
 // from electron-builder YAML metadata text. Only canonical 64-byte base64 digests
-// are retained.
+// are retained, and per-file entries take precedence over legacy top-level fields.
 func ParseElectronBuilderYmlSHA512(text string) map[string]string {
 	out := make(map[string]string)
-	var currentURL, topPath, topSHA string
-	for _, raw := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		line := ymlCommentRe.ReplaceAllString(raw, "")
-		if m := ymlItemURLRe.FindStringSubmatch(line); len(m) == 2 {
-			currentURL = unquoteYml(m[1])
+	var doc parsedElectronBuilderYml
+	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
+		return out
+	}
+	for _, f := range doc.Files {
+		u := strings.TrimSpace(f.URL)
+		if u == "" {
 			continue
 		}
-		if m := ymlNestedSHA512Re.FindStringSubmatch(line); len(m) == 2 && currentURL != "" {
-			sha := unquoteYml(m[1])
-			if sha512Base64Re.MatchString(sha) {
-				out[currentURL] = sha
-			}
-			continue
-		}
-		if m := ymlTopPathSHARe.FindStringSubmatch(line); len(m) == 3 {
-			currentURL = ""
-			if m[1] == "path" {
-				topPath = unquoteYml(m[2])
-			} else {
-				topSHA = unquoteYml(m[2])
-			}
-			continue
-		}
-		if len(line) > 0 && line[0] != ' ' && line[0] != '\t' {
-			currentURL = ""
+		if sha, ok := validateSHA512(f.SHA512); ok {
+			out[u] = sha
 		}
 	}
-	if topPath != "" && topSHA != "" && sha512Base64Re.MatchString(topSHA) {
-		if _, exists := out[topPath]; !exists {
-			out[topPath] = topSHA
+	topPath := strings.TrimSpace(doc.Path)
+	if topPath != "" {
+		if sha, ok := validateSHA512(doc.SHA512); ok {
+			if _, exists := out[topPath]; !exists {
+				out[topPath] = sha
+			}
 		}
 	}
 	return out
