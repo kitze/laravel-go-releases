@@ -3,7 +3,7 @@ module github.com/kitze/laravel-go-releases
 go 1.27
 
 require (
-	go.laravel.com v0.2.0
+	go.laravel.com v0.4.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
